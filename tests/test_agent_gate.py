@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -73,17 +74,17 @@ class Classifier(unittest.TestCase):
 
 
 PS = """\
-  100     1 /Applications/Docker.app/Contents/MacOS/com.docker.backend
-  200   150 /bin/zsh -c cd /w && /w/.venv/bin/python -m pytest -n 4 tests
-  201   200 /w/.venv/bin/python -m pytest -n 4 tests
-  202   201 /w/.venv/bin/python -c from xdist.remote import main
-  203   201 /w/.venv/bin/python -m pytest worker
-  300   150 node /w/client/node_modules/.bin/../vitest/vitest.mjs run src
-  301   300 node /w/client/node_modules/vitest/dist/workers/forks.js
-  400   150 node /w/node_modules/.bin/../typescript/bin/tsc --noEmit -p .
-  500   150 node /w/node_modules/vite/bin/vite.js --port 31043
-  600   150 grep -rn pytest tests
-  700     1 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/launchd_sim /Users/u/Library/Developer/CoreSimulator/Devices/0A1B/data/var/run/launchd_bootstrap.plist
+  100     1 02-01:00:00 /Applications/Docker.app/Contents/MacOS/com.docker.backend
+  200   150       00:42 /bin/zsh -c cd /w && /w/.venv/bin/python -m pytest -n 4 tests
+  201   200       00:42 /w/.venv/bin/python -m pytest -n 4 tests
+  202   201       00:42 /w/.venv/bin/python -c from xdist.remote import main
+  203   201       00:42 /w/.venv/bin/python -m pytest worker
+  300   150       00:42 node /w/client/node_modules/.bin/../vitest/vitest.mjs run src
+  301   300       00:42 node /w/client/node_modules/vitest/dist/workers/forks.js
+  400   150       00:42 node /w/node_modules/.bin/../typescript/bin/tsc --noEmit -p .
+  500   150       00:42 node /w/node_modules/vite/bin/vite.js --port 31043
+  600   150       00:42 grep -rn pytest tests
+  700     1     1:02:03 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/launchd_sim /Users/u/Library/Developer/CoreSimulator/Devices/0A1B/data/var/run/launchd_bootstrap.plist
 """
 
 VM_STAT = """\
@@ -97,19 +98,18 @@ Swapouts:                                     975033.
 class Machine(unittest.TestCase):
     def test_a_job_counts_once_whatever_its_workers_and_a_booted_simulator_is_a_job(self):
         jobs = gate.heavy_jobs(PS.splitlines())
-        self.assertEqual([pid for pid, _ in jobs], [201, 300, 400, 700])
+        self.assertEqual([(pid, age) for pid, age, _ in jobs], [(201, 42), (300, 42), (400, 42), (700, 3723)])
 
     def test_swap_is_read_in_bytes(self):
         self.assertEqual(gate.swapped_out_bytes(VM_STAT), 975033 * 16384)
 
-    def test_disk_too_full_for_swap_leaves_one_slot(self):
-        self.assertEqual(gate.slots(16, 120), 3)
-        self.assertEqual(gate.slots(16, gate.DISK_FLOOR_GIB - 1), 1)
+    def test_slots_shrink_as_the_disk_fills_because_swap_lives_there(self):
+        self.assertEqual([gate.slots(16, disk) for disk in (120, 20, 15, 12, 3)], [3, 3, 2, 1, 1])
 
 
-def machine(jobs: int, swapped_out: int = 0) -> dict:
+def machine(jobs: int, swapped_out: int = 0, just_started: int = 0) -> dict:
     return {
-        "jobs": [(1000 + i, "node vitest") for i in range(jobs)],
+        "jobs": [(1000 + i, 1 if i < just_started else 600, "node vitest") for i in range(jobs)],
         "ram_gib": 16,
         "pressure": 1,
         "swapped_out": swapped_out,
@@ -121,7 +121,7 @@ class Hold(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        for name, value in {"STATE": Path(tmp.name) / "state", "LOG": Path(tmp.name) / "log", "POLL_S": 0.01}.items():
+        for name, value in {"STATE": Path(tmp.name) / "state", "LOG": Path(tmp.name) / "log", "POLL_S": 0.01, "READ_EVERY_S": 0.005}.items():
             patcher = mock.patch.object(gate, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -136,6 +136,21 @@ class Hold(unittest.TestCase):
     def test_a_command_runs_alone_at_once(self):
         with mock.patch.object(gate, "read_machine", lambda: machine(0)), mock.patch.object(gate, "WAIT_S", 0):
             self.assertIsNone(gate.hold({"tool_use_id": "t0"}))
+
+    def test_a_second_job_starts_at_once_on_a_calm_machine_another_waiter_just_read(self):
+        with mock.patch.object(gate, "read_machine", lambda: machine(0)):
+            self.assertIsNone(gate.hold({"tool_use_id": "first"}))
+        time.sleep(gate.READ_EVERY_S)
+        with mock.patch.object(gate, "read_machine", lambda: machine(1)), mock.patch.object(gate, "WAIT_S", 0):
+            self.assertIsNone(gate.hold({"tool_use_id": "second"}))
+
+    def test_an_admitted_command_counts_once_its_process_shows(self):
+        with mock.patch.object(gate, "read_machine", lambda: machine(1)):
+            self.assertIsNone(gate.hold({"tool_use_id": "a"}))
+        time.sleep(gate.READ_EVERY_S)
+        with mock.patch.object(gate, "read_machine", lambda: machine(2, just_started=1)), \
+                mock.patch.object(gate, "WAIT_S", 0):
+            self.assertIsNone(gate.hold({"tool_use_id": "b"}))
 
     def test_a_command_runs_once_a_slot_frees(self):
         readings = iter([machine(3), machine(3), machine(2)])

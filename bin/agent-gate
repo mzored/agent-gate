@@ -9,14 +9,18 @@ runs as a PreToolUse hook on Bash in every Claude Code and Codex session (600 s 
 A heavy command (see HEAVY_COMMAND) waits until
 - fewer than `slots()` heavy jobs run on the machine: heavy processes read from `ps` (a process under
   another heavy one is part of that job, and each booted simulator is a job), plus commands admitted
-  in the last RAMP_S seconds whose processes may not show yet; and
+  in the last RAMP_S seconds beyond the heavy processes that started in that time, since those may
+  not show yet; and
 - memory is calm: macOS memory pressure is normal and the host swaps out no more than
   MAX_SWAPOUT_MIBPS. The kernel's free-memory level is no guide: it read 30-44% while the host
   swapped out 270 MB/s. With no heavy job running, only critical pressure holds a command back, so
   work always progresses.
+Waiters share one reading of the machine, taken at most every READ_EVERY_S seconds, so however many
+agents wait, the gate costs the Mac one `ps` a second; the swap-out rate comes from the shared
+readings, so a command does not wait to measure it.
 Then the command runs exactly as written: the hook never rewrites or approves it, and the session's
 permission rules still apply. A command still waiting after WAIT_S seconds is refused with what holds
-the machine, so the agent finishes or waits for the work it already started instead of adding more.
+the machine, so the agent can do other work and run it again later.
 Everything else passes at once. If the hook cannot read the machine it lets the command run and logs
 why: it must never stop agents' work by failing itself.
 
@@ -41,10 +45,11 @@ STATE = Path.home() / ".local" / "state" / "agent-gate"
 LOG = Path.home() / "Library" / "Logs" / "agent-gate.log"
 RAMP_S = 30
 WAIT_S = 540
-POLL_S = 3
+POLL_S = 1
+READ_EVERY_S = 1
 MAX_SWAPOUT_MIBPS = 10
 GIB_PER_SLOT = 5
-DISK_FLOOR_GIB = 20
+DISK_RESERVE_GIB = 5
 
 # A command is heavy when one of its segments starts with one of these, after `cd`, `time`, `env`,
 # variable assignments and the like. Matching segment starts, not anywhere, keeps paths, commit
@@ -125,25 +130,35 @@ def is_heavy_command(command: str) -> bool:
     return False
 
 
-def heavy_jobs(ps_lines: list[str]) -> list[tuple[int, str]]:
-    """The heavy jobs in `ps -axo pid=,ppid=,command=` output: heavy processes with no heavy ancestor."""
+def _seconds(etime: str) -> int:
+    """`ps` elapsed time, [[dd-]hh:]mm:ss, in seconds."""
+    days, _, clock = etime.rpartition("-")
+    seconds = 0
+    for part in clock.split(":"):
+        seconds = seconds * 60 + int(part)
+    return seconds + int(days or 0) * 86400
+
+
+def heavy_jobs(ps_lines: list[str]) -> list[tuple[int, int, str]]:
+    """The heavy jobs in `ps -axo pid=,ppid=,etime=,command=` output, as (pid, seconds running, command):
+    heavy processes with no heavy ancestor."""
     parent: dict[int, int] = {}
-    heavy: dict[int, str] = {}
+    heavy: dict[int, tuple[int, str]] = {}
     for line in ps_lines:
-        parts = line.split(None, 2)
-        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not parts[0].isdigit() or not parts[1].isdigit():
             continue
-        pid, ppid, command = int(parts[0]), int(parts[1]), parts[2]
+        pid, ppid, command = int(parts[0]), int(parts[1]), parts[3]
         parent[pid] = ppid
         if not _NOT_A_JOB.search(command) and HEAVY_PROCESS.search(command):
-            heavy[pid] = command
+            heavy[pid] = (_seconds(parts[2]), command)
     jobs = []
-    for pid, command in heavy.items():
+    for pid, (age, command) in heavy.items():
         ancestor, depth = parent.get(pid, 0), 0
         while ancestor > 1 and ancestor not in heavy and depth < 64:
             ancestor, depth = parent.get(ancestor, 0), depth + 1
         if ancestor not in heavy:
-            jobs.append((pid, command))
+            jobs.append((pid, age, command))
     return sorted(jobs)
 
 
@@ -154,10 +169,10 @@ def swapped_out_bytes(vm_stat: str) -> int:
 
 
 def slots(ram_gib: float, free_disk_gib: float) -> int:
-    """Heavy jobs the machine runs at once; one while the disk is too full for swap to grow."""
-    if free_disk_gib < DISK_FLOOR_GIB:
-        return 1
-    return max(1, int(ram_gib // GIB_PER_SLOT))
+    """Heavy jobs the machine runs at once: one per GIB_PER_SLOT of RAM, and no more than free disk
+    beyond DISK_RESERVE_GIB holds at GIB_PER_SLOT each, because macOS swaps to the disk and stops
+    growing swap when it is nearly full. Never fewer than one."""
+    return max(1, int(min(ram_gib, free_disk_gib - DISK_RESERVE_GIB) // GIB_PER_SLOT))
 
 
 def admit(jobs: int, capacity: int, pressure: int, swapout_mibps: float | None) -> bool:
@@ -175,7 +190,7 @@ def _run(*argv: str) -> str:
 def read_machine() -> dict:
     disk = os.statvfs("/System/Volumes/Data")
     return {
-        "jobs": heavy_jobs(_run("/bin/ps", "-axo", "pid=,ppid=,command=").splitlines()),
+        "jobs": heavy_jobs(_run("/bin/ps", "-axo", "pid=,ppid=,etime=,command=").splitlines()),
         "ram_gib": int(_run("/usr/sbin/sysctl", "-n", "hw.memsize")) / 2**30,
         "pressure": int(_run("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level")),
         "swapped_out": swapped_out_bytes(_run("/usr/bin/vm_stat")),
@@ -204,9 +219,28 @@ def log(line: str) -> None:
         fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
 
 
+def observe(now: float) -> tuple[dict, float | None]:
+    """The machine as all waiters share it, and the MiB/s it swaps out since the reading before (None
+    when that is over a minute old). Read again only when the shared reading is READ_EVERY_S old;
+    called under the lock."""
+    shared_path = STATE / "machine.json"
+    try:
+        shared = json.loads(shared_path.read_text())
+        age = now - shared["at"]
+        if 0 <= age < READ_EVERY_S:
+            return shared["machine"], shared["swapout"]
+        before = shared["machine"]["swapped_out"]
+    except (OSError, ValueError, KeyError):  # none yet, or cut short: read the machine afresh
+        age, before = float("inf"), 0
+    machine = read_machine()
+    swapout = (machine["swapped_out"] - before) / age / 2**20 if 0 < age <= 60 else None
+    shared_path.write_text(json.dumps({"at": now, "machine": machine, "swapout": swapout}))
+    return machine, swapout
+
+
 def describe(machine: dict, recent: int, swapout_mibps: float | None = None) -> str:
     capacity = slots(machine["ram_gib"], machine["free_disk_gib"])
-    held = "; ".join(f"pid {pid}: {command[:90]}" for pid, command in machine["jobs"][:6]) or "none"
+    held = "; ".join(f"pid {pid}: {command[:90]}" for pid, _, command in machine["jobs"][:6]) or "none"
     swap = "" if swapout_mibps is None else f", swapping out {swapout_mibps:.0f} MiB/s"
     return (
         f"{len(machine['jobs'])} heavy jobs running and {recent} just admitted, {capacity} slots; "
@@ -219,30 +253,28 @@ def hold(payload: dict) -> str | None:
     """Wait for room; return a refusal reason, or None once the command may run."""
     started = time.monotonic()
     tool_use_id = re.sub(r"[^A-Za-z0-9_.-]", "_", str(payload.get("tool_use_id") or os.getpid()))
-    previous = None  # (monotonic time, bytes swapped out) at this waiter's last reading
     STATE.mkdir(parents=True, exist_ok=True)
     while True:
         with (STATE / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            now = time.monotonic()
-            machine = read_machine()
-            swapout = None if previous is None else (machine["swapped_out"] - previous[1]) / (now - previous[0]) / 2**20
-            previous = (now, machine["swapped_out"])
-            recent = recent_admissions(time.time())
+            now = time.time()
+            machine, swapout = observe(now)
+            recent = recent_admissions(now)
             capacity = slots(machine["ram_gib"], machine["free_disk_gib"])
-            if admit(len(machine["jobs"]) + len(recent), capacity, machine["pressure"], swapout):
+            started_lately = sum(1 for _, age, _ in machine["jobs"] if age < RAMP_S)
+            jobs = len(machine["jobs"]) + max(0, len(recent) - started_lately)
+            if admit(jobs, capacity, machine["pressure"], swapout):
                 (STATE / "admitted" / tool_use_id).touch()
-                if now - started >= 10:
-                    log(f"admitted after {now - started:.0f}s in {payload.get('cwd', '?')}")
+                waited = time.monotonic() - started
+                if waited >= 10:
+                    log(f"admitted after {waited:.0f}s in {payload.get('cwd', '?')}")
                 return None
         if time.monotonic() - started >= WAIT_S:
             reason = describe(machine, len(recent), swapout)
             log(f"refused after {WAIT_S}s in {payload.get('cwd', '?')}: {reason}")
             return (
-                f"This Mac has no room for another heavy command after {WAIT_S // 60} minutes of waiting: "
-                f"{reason}. Many agents share this machine. Do not start more parallel work: finish or wait "
-                "for the jobs and delegates you already started, do lighter work meanwhile, then run this "
-                "command again."
+                f"Not run: for {WAIT_S // 60} minutes this Mac had no room for another heavy command ({reason}). "
+                "Run it again later; other work can go on meanwhile."
             )
         time.sleep(POLL_S)
 
