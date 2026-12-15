@@ -9,13 +9,13 @@ runs as a PreToolUse hook on Bash in every Claude Code and Codex session (600 s 
 A heavy command (see HEAVY_COMMAND) waits until
 - fewer than `slots()` heavy jobs run on the machine: heavy processes read from `ps` (a process under
   another heavy one is part of that job, and each booted simulator is a job), plus commands admitted
-  in the last RAMP_S seconds beyond the heavy processes that started in that time, since those may
-  not show yet; and
+  in the last RAMP_S seconds that have not ended, beyond the heavy processes that started in that
+  time, since those may not show yet; and
 - memory is calm: macOS memory pressure is normal and the host swaps out no more than
   MAX_SWAPOUT_MIBPS. The kernel's free-memory level is no guide: it read 30-44% while the host
   swapped out 270 MB/s. With no heavy job running, only critical pressure holds a command back, so
   work always progresses.
-Waiters share one reading of the machine, taken at most every READ_EVERY_S seconds, so however many
+Waiters share one reading of the machine, taken at most every POLL_S seconds, so however many
 agents wait, the gate costs the Mac one `ps` a second; the swap-out rate comes from the shared
 readings, so a command does not wait to measure it.
 Then the command runs exactly as written: the hook never rewrites or approves it, and the session's
@@ -25,6 +25,7 @@ Everything else passes at once. If the hook cannot read the machine it lets the 
 why: it must never stop agents' work by failing itself.
 
 Usage: agent-gate pre       (the hook; reads the PreToolUse payload on stdin)
+       agent-gate post      (the hook after the command; frees the slot of a command that has ended)
        agent-gate status    (what it sees now)
        agent-gate off | on  (let every command through, or hold heavy ones again, on the whole Mac)
 Log: ~/Library/Logs/agent-gate.log (waits of 10 s or more, refusals, errors).
@@ -46,25 +47,25 @@ LOG = Path.home() / "Library" / "Logs" / "agent-gate.log"
 RAMP_S = 30
 WAIT_S = 540
 POLL_S = 1
-READ_EVERY_S = 1
 MAX_SWAPOUT_MIBPS = 10
 GIB_PER_SLOT = 5
 DISK_RESERVE_GIB = 5
 
 # A command is heavy when one of its segments starts with one of these, after `cd`, `time`, `env`,
-# variable assignments and the like. Matching segment starts, not anywhere, keeps paths, commit
+# `do`, variable assignments and the like. Matching segment starts, not anywhere, keeps paths, commit
 # messages and heredoc text that merely name a tool from counting.
 _OPTS = r"(?:\s+--?[\w-]+(?:[= ](?!-)\S+)?)*"
+_END = r"(?![\w-])"  # `playwright-cli click` drives a browser; it is not `playwright`
 HEAVY_COMMAND = re.compile(
     r"(?:\S*/)?(?:pytest|py\.test|vitest|jest|playwright|tsc|tsgo|mypy|basedpyright|pyright|knip|mocha|"
-    r"xcodebuild|gradlew?|swift\s+(?:build|test)|cargo\s+(?:build|test)|go\s+test)\b"
+    r"xcodebuild|gradlew?|swift\s+(?:build|test)|cargo\s+(?:build|test)|go\s+test)" + _END +
     r"|(?:\S*/)?python[\d.]*" + _OPTS + r"\s+-m\s+(?:pytest|mypy|basedpyright|pyright)\b"
     r"|(?:\S*/)?node" + _OPTS + r"\s+--test\b"
     r"|(?:\S*/)?(?:pnpm|npm|yarn|bun)" + _OPTS
     + r"\s+(?:install|i|ci|add|test|t|build|typecheck|type-check|e2e|lint|check"
-    r"|exec\s+(?:vitest|tsc|tsgo|jest|playwright|knip|eslint|next\s+build|vite\s+build)"
+    r"|exec\s+(?:vitest|tsc|tsgo|jest|playwright|knip|eslint|next\s+build|vite\s+build)" + _END +
     r"|run\s+[\w:-]*(?:test|build|typecheck|type-check|e2e|lint|check)[\w:-]*)\b"
-    r"|(?:\S*/)?(?:npx|pnpx|bunx)" + _OPTS + r"\s+(?:tsc|tsgo|vitest|jest|playwright|knip|eslint|next\s+build|vite\s+build)\b"
+    r"|(?:\S*/)?(?:npx|pnpx|bunx)" + _OPTS + r"\s+(?:tsc|tsgo|vitest|jest|playwright|knip|eslint|next\s+build|vite\s+build)" + _END +
     r"|(?:\S*/)?(?:next|vite)\s+build\b"
     r"|(?:\S*/)?uv" + _OPTS + r"\s+(?:sync|pip\s+install|run" + _OPTS + r"\s+(?:pytest|mypy|basedpyright|pyright))\b"
     r"|(?:\S*/)?(?:poetry\s+install|pip3?\s+install)\b"
@@ -72,15 +73,18 @@ HEAVY_COMMAND = re.compile(
     r"|make" + _OPTS + r"(?:\s+-C\s+\S+)?" + _OPTS
     + r"\s+(?![\w-]*(?:stop|down|logs|status|help|links|prune|retire|sweep|tag|config)\b)"
     r"[\w-]*(?:test|check|e2e|build|lint|type|smoke|screenshot|dev|ios|android|openapi|images?)[\w-]*"
-    r"|docker" + _OPTS + r"\s+(?:build|buildx|compose" + _OPTS + r"(?:\s+-f\s+\S+)*" + _OPTS + r"\s+(?:up|build|run))\b"
+    r"|docker" + _OPTS + r"\s+(?:build|buildx\s+(?:build|bake)|compose" + _OPTS + r"(?:\s+-f\s+\S+)*" + _OPTS + r"\s+(?:up|build|run))\b"
     r"|xcrun\s+simctl\s+boot\b"
-    r"|(?:\S*/)?scripts/[\w./-]*(?:e2e|test|check|smoke|simulator|screenshot|native)[\w.-]*"
+    # A script counts by a whole word of its file name: `scripts/check-native.sh`, not `scripts/precheck`.
+    r"|(?:\S*/)?scripts/(?:[\w.-]+/)*[\w.-]*?(?<![A-Za-z0-9])"
+    r"(?:e2e|test|check|smoke|simulator|screenshot|native)(?![A-Za-z0-9])[\w.-]*(?![\w./-])"
 )
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|&\n]")
 _LEADING_NOISE = re.compile(
-    r"^(?:\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*|env|time|exec|nice(?:\s+-n\s*-?\d+)?|caffeinate(?:\s+-\w+)*"
+    r"^(?:\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*|do|then|else|if|while|until|!|env|time|exec"
+    r"|nice(?:\s+-n\s*-?\d+)?|caffeinate(?:\s+-\w+)*"
     r"|(?:\S*/)?(?:sh|bash|zsh)(?:\s+-(?![A-Za-z]*n)[A-Za-z]+)*"  # `sh -n` only parses
-    r"|timeout\s+(?:-\S+\s+)*\S+|command|builtin|noglob)\s+)*"
+    r"|timeout\s+(?:-\S+\s+)*\S+|command|builtin|noglob)(?:\s+|$))*"
 )
 # `bash -c 'pnpm test'` runs what it quotes, so that quoted text is kept as a command.
 _SHELL_C = re.compile(r"(?:^|[;&|(\s])(?:\S*/)?(?:sh|bash|zsh)\s+-[A-Za-z]*c[A-Za-z]*\s+'([^']*)'")
@@ -177,7 +181,7 @@ def slots(ram_gib: float, free_disk_gib: float) -> int:
 
 def admit(jobs: int, capacity: int, pressure: int, swapout_mibps: float | None) -> bool:
     """`pressure` is kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical.
-    `swapout_mibps` is None until this waiter has read the machine twice."""
+    `swapout_mibps` is None when no reading in the last minute gives a rate."""
     if jobs == 0:
         return pressure < 4
     return jobs < capacity and pressure == 1 and swapout_mibps is not None and swapout_mibps <= MAX_SWAPOUT_MIBPS
@@ -213,6 +217,11 @@ def recent_admissions(now: float) -> list[Path]:
     return recent
 
 
+def marker(payload: dict) -> Path:
+    """The file that counts an admitted command as a job until it ends or is RAMP_S old."""
+    return STATE / "admitted" / re.sub(r"[^A-Za-z0-9_.-]", "_", str(payload.get("tool_use_id") or os.getpid()))
+
+
 def log(line: str) -> None:
     LOG.parent.mkdir(parents=True, exist_ok=True)
     with LOG.open("a") as fh:
@@ -221,13 +230,13 @@ def log(line: str) -> None:
 
 def observe(now: float) -> tuple[dict, float | None]:
     """The machine as all waiters share it, and the MiB/s it swaps out since the reading before (None
-    when that is over a minute old). Read again only when the shared reading is READ_EVERY_S old;
-    called under the lock."""
+    when that is over a minute old). Read again only when the shared reading is POLL_S old; called
+    under the lock."""
     shared_path = STATE / "machine.json"
     try:
         shared = json.loads(shared_path.read_text())
         age = now - shared["at"]
-        if 0 <= age < READ_EVERY_S:
+        if 0 <= age < POLL_S:
             return shared["machine"], shared["swapout"]
         before = shared["machine"]["swapped_out"]
     except (OSError, ValueError, KeyError):  # none yet, or cut short: read the machine afresh
@@ -252,7 +261,6 @@ def describe(machine: dict, recent: int, swapout_mibps: float | None = None) -> 
 def hold(payload: dict) -> str | None:
     """Wait for room; return a refusal reason, or None once the command may run."""
     started = time.monotonic()
-    tool_use_id = re.sub(r"[^A-Za-z0-9_.-]", "_", str(payload.get("tool_use_id") or os.getpid()))
     STATE.mkdir(parents=True, exist_ok=True)
     while True:
         with (STATE / "lock").open("a") as lock:
@@ -264,7 +272,7 @@ def hold(payload: dict) -> str | None:
             started_lately = sum(1 for _, age, _ in machine["jobs"] if age < RAMP_S)
             jobs = len(machine["jobs"]) + max(0, len(recent) - started_lately)
             if admit(jobs, capacity, machine["pressure"], swapout):
-                (STATE / "admitted" / tool_use_id).touch()
+                marker(payload).touch()
                 waited = time.monotonic() - started
                 if waited >= 10:
                     log(f"admitted after {waited:.0f}s in {payload.get('cwd', '?')}")
@@ -295,15 +303,20 @@ def main(argv: list[str]) -> int:
             print("agent-gate is off: every command runs at once. `agent-gate on` turns it back on.")
         print(describe(read_machine(), len(recent_admissions(time.time()))))
         return 0
-    if mode != "pre":
+    if mode not in ("pre", "post"):
         print(__doc__)
         return 2
     if off.exists():
         return 0
     try:
         payload = json.load(sys.stdin)
-        command = (payload.get("tool_input") or {}).get("command") or ""
-        if not is_heavy_command(command):
+        tool_input = payload.get("tool_input") or {}
+        if mode == "post":
+            # A command sent to the background has only started, so its marker stays.
+            if not tool_input.get("run_in_background"):
+                marker(payload).unlink(missing_ok=True)
+            return 0
+        if not is_heavy_command(tool_input.get("command") or ""):
             return 0
         reason = hold(payload)
     except Exception as error:  # noqa: BLE001 - the gate must never be what stops agents' work
