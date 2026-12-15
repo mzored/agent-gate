@@ -8,14 +8,14 @@ It needs macOS and Python 3.9 or newer.
 
 A heavy command is a test runner, type check, dependency install, build, image build, local stand or simulator boot; `HEAVY_COMMAND` in [`bin/agent-gate`](bin/agent-gate) lists them. It waits until both hold:
 
-- Fewer heavy jobs run on the Mac than it has slots: one per 5 GiB of RAM, and no more than one per 5 GiB of free disk beyond a 5 GiB reserve, because macOS swaps to the disk. A job counts once however many workers it starts, and every booted simulator counts as a job for as long as it runs.
+- Fewer heavy jobs run on the Mac than it has slots: one per 5 GiB of RAM, and no more than one per 5 GiB of free disk beyond a 5 GiB reserve, because macOS swaps to the disk. A job counts once however many workers it starts, and every booted simulator counts as a job for as long as it runs. A command the gate let through counts until it ends, or for 30 seconds if the gate is not told that it ended, because its processes may not show at once.
 - Memory is calm: macOS memory pressure is normal and the Mac swaps out no more than 10 MiB/s. When no heavy job runs, only critical pressure holds a command, so work always progresses.
 
 Only heavy commands wait; the agents themselves and every other command run at once. Waiting commands share one reading of the Mac a second, so a long queue costs the Mac almost nothing. After nine minutes of waiting, a command is refused with a list of what holds the machine, and the agent can run it again later. If the hook itself fails, it lets the command run and logs why.
 
 ## Install
 
-Add the hook to `~/.claude/settings.json` for Claude Code and to Codex's `hooks.json`; both use the same shape:
+Add the hooks to `~/.claude/settings.json` for Claude Code and to Codex's `hooks.json`. `pre` holds a heavy command; `post` tells the gate that a command ended, so its slot is free at once.
 
 ```json
 {
@@ -32,10 +32,24 @@ Add the hook to `~/.claude/settings.json` for Claude Code and to Codex's `hooks.
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "/path/to/agent-gate/bin/agent-gate post", "timeout": 5 }]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "/path/to/agent-gate/bin/agent-gate post", "timeout": 5 }]
+      }
     ]
   }
 }
 ```
+
+Claude Code runs `PostToolUseFailure`, not `PostToolUse`, after a command that exits non-zero, so it needs both. Codex runs `PostToolUse` after every command and has no `PostToolUseFailure`: leave that entry out of its `hooks.json`.
 
 ## Use
 

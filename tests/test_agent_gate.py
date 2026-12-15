@@ -45,6 +45,7 @@ HEAVY = [
     "sh scripts/check-native.sh --quick",
     "sh scripts/simulator.sh xcodebuild test -project A.xcodeproj -scheme B",
     "bash -lc 'cd /w && pnpm test'",
+    "for t in tests/a.py tests/b.py; do make test TESTS=$t 2>&1 | tail -3; done",
 ]
 LIGHT = [
     "git status --short",
@@ -58,6 +59,11 @@ LIGHT = [
     "ls node_modules/.bin/vitest",
     "bash -c 'git status'",
     "sh -n scripts/check-native.sh 2>&1 | head",
+    "scripts/error-loop-precheck --state /tmp/state.json --ack",
+    "scripts/testing/playwright-cli.sh --help",
+    "playwright-cli -s=ru click \"getByRole('button')\"",
+    "docker buildx ls 2>/dev/null",
+    "C=node_modules/.pnpm/playwright-core@1.65.1/node_modules/playwright; ls $C",
 ]
 
 
@@ -121,13 +127,14 @@ class Hold(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        for name, value in {"STATE": Path(tmp.name) / "state", "LOG": Path(tmp.name) / "log", "POLL_S": 0.01, "READ_EVERY_S": 0.005}.items():
+        for name, value in {"STATE": Path(tmp.name) / "state", "LOG": Path(tmp.name) / "log", "POLL_S": 0.01}.items():
             patcher = mock.patch.object(gate, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def run_hook(self, *argv: str, command: str = "pnpm test") -> str:
-        payload = {"tool_name": "Bash", "tool_use_id": "x", "tool_input": {"command": command}}
+    def run_hook(self, *argv: str, tool_use_id: str = "x", background: bool = False) -> str:
+        tool_input = {"command": "pnpm test", "run_in_background": background}
+        payload = {"tool_name": "Bash", "tool_use_id": tool_use_id, "tool_input": tool_input}
         out = io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(out):
             gate.main(list(argv))
@@ -140,14 +147,14 @@ class Hold(unittest.TestCase):
     def test_a_second_job_starts_at_once_on_a_calm_machine_another_waiter_just_read(self):
         with mock.patch.object(gate, "read_machine", lambda: machine(0)):
             self.assertIsNone(gate.hold({"tool_use_id": "first"}))
-        time.sleep(gate.READ_EVERY_S)
+        time.sleep(gate.POLL_S)
         with mock.patch.object(gate, "read_machine", lambda: machine(1)), mock.patch.object(gate, "WAIT_S", 0):
             self.assertIsNone(gate.hold({"tool_use_id": "second"}))
 
     def test_an_admitted_command_counts_once_its_process_shows(self):
         with mock.patch.object(gate, "read_machine", lambda: machine(1)):
             self.assertIsNone(gate.hold({"tool_use_id": "a"}))
-        time.sleep(gate.READ_EVERY_S)
+        time.sleep(gate.POLL_S)
         with mock.patch.object(gate, "read_machine", lambda: machine(2, just_started=1)), \
                 mock.patch.object(gate, "WAIT_S", 0):
             self.assertIsNone(gate.hold({"tool_use_id": "b"}))
@@ -163,6 +170,16 @@ class Hold(unittest.TestCase):
             self.assertIsNone(gate.hold({"tool_use_id": "b"}))
             with mock.patch.object(gate, "WAIT_S", 0):
                 self.assertIn("no room", gate.hold({"tool_use_id": "c"}))
+
+    def test_a_command_that_ended_frees_its_slot_and_one_sent_to_the_background_keeps_it(self):
+        with mock.patch.object(gate, "read_machine", lambda: machine(1)):
+            self.assertEqual(self.run_hook("pre", tool_use_id="a"), "")
+            self.assertEqual(self.run_hook("pre", tool_use_id="b", background=True), "")
+            self.run_hook("post", tool_use_id="b", background=True)
+            with mock.patch.object(gate, "WAIT_S", 0):
+                self.assertIn('"deny"', self.run_hook("pre", tool_use_id="c"))
+                self.run_hook("post", tool_use_id="a")
+                self.assertEqual(self.run_hook("pre", tool_use_id="c"), "")
 
     def test_while_the_host_swaps_no_second_job_starts(self):
         swapping = (machine(1, swapped_out=n * 2**30) for n in itertools.count())
