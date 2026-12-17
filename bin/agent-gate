@@ -91,12 +91,13 @@ _SHELL_C = re.compile(r"(?:^|[;&|(\s])(?:\S*/)?(?:sh|bash|zsh)\s+-[A-Za-z]*c[A-Z
 _HEREDOC_START = re.compile(r"<<-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
 
 # A process is part of a heavy job when its command line runs one of these tools. A booted simulator
-# runs one launchd_sim and keeps its memory until it shuts down, whoever booted it.
+# runs one launchd_sim and keeps its memory until it shuts down, whoever booted it. The browser that
+# `playwright-cli` keeps open runs from playwright-core and is not one: it idles between commands.
 HEAVY_PROCESS = re.compile(
     r"(?:^|/)(?:pytest|py\.test|tsgo|xcodebuild|basedpyright|mypy|knip|launchd_sim)(?:\s|$)"
     r"|python[\d.]*\s(?:.*\s)?-m\s(?:pytest|mypy|basedpyright|pyright)\b"
     r"|node[\w.-]*\s(?:.*\s)?--test\b"
-    r"|/(?:vitest|jest|playwright|playwright-core|@playwright/test|knip|eslint|tsgo)/"
+    r"|/(?:vitest|jest|playwright|@playwright/test|knip|eslint|tsgo)/"
     r"|/typescript/(?:bin|lib)/tsc\b"
     r"|/next/dist/bin/next\s+build\b|/vite/bin/vite\.js\s+build\b"
     r"|(?:pnpm\.c?js|npm-cli\.js|yarn\.c?js|/bin/(?:pnpm|npm|yarn))\s+(?:\S+\s+)*?(?:install|i|ci|add)\b"

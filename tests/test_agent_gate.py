@@ -90,6 +90,7 @@ PS = """\
   400   150       00:42 node /w/node_modules/.bin/../typescript/bin/tsc --noEmit -p .
   500   150       00:42 node /w/node_modules/vite/bin/vite.js --port 31043
   600   150       00:42 grep -rn pytest tests
+  650     1       09:00 node /opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright-core/lib/entry/cliDaemon.js audit
   700     1     1:02:03 /Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/launchd_sim /Users/u/Library/Developer/CoreSimulator/Devices/0A1B/data/var/run/launchd_bootstrap.plist
 """
 
