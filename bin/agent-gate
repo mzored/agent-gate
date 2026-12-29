@@ -15,6 +15,7 @@ A heavy command (see HEAVY_COMMAND) waits until
   MAX_SWAPOUT_MIBPS. The kernel's free-memory level is no guide: it read 30-44% while the host
   swapped out 270 MB/s. With no heavy job running, only critical pressure holds a command back, so
   work always progresses.
+Waiting commands go in the order they came, so a session that sends many cannot keep another's waiting.
 Waiters share one reading of the machine, taken at most every POLL_S seconds, so however many
 agents wait, the gate costs the Mac one `ps` a second; the swap-out rate comes from the shared
 readings, so a command does not wait to measure it.
@@ -54,7 +55,7 @@ DISK_RESERVE_GIB = 5
 # A command is heavy when one of its segments starts with one of these, after `cd`, `time`, `env`,
 # `do`, variable assignments and the like. Matching segment starts, not anywhere, keeps paths, commit
 # messages and heredoc text that merely name a tool from counting.
-_OPTS = r"(?:\s+--?[\w-]+(?:[= ](?!-)\S+)?)*"
+_OPTS = r"(?:\s+-[\w-]+(?:[= ](?!-)\S+)?)*"
 _END = r"(?![\w-])"  # `playwright-cli click` drives a browser; it is not `playwright`
 HEAVY_COMMAND = re.compile(
     r"(?:\S*/)?(?:pytest|py\.test|vitest|jest|playwright|tsc|tsgo|mypy|basedpyright|pyright|knip|mocha|"
@@ -90,21 +91,25 @@ _LEADING_NOISE = re.compile(
 _SHELL_C = re.compile(r"(?:^|[;&|(\s])(?:\S*/)?(?:sh|bash|zsh)\s+-[A-Za-z]*c[A-Za-z]*\s+'([^']*)'")
 _HEREDOC_START = re.compile(r"<<-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
 
-# A process is part of a heavy job when its command line runs one of these tools. A booted simulator
-# runs one launchd_sim and keeps its memory until it shuts down, whoever booted it. The browser that
-# `playwright-cli` keeps open runs from playwright-core and is not one: it idles between commands.
+# A process is part of a heavy job when the program it runs is one of these tools: its executable, or
+# the script its interpreter runs. Arguments never count, since they only name tools: an agent's carry
+# its prompt and its MCP servers. A booted simulator runs one launchd_sim and keeps its memory until it
+# shuts down, whoever booted it. A browser that `playwright-cli` or Playwright's MCP server keeps open
+# is not a job: it idles between commands.
+_DIR = r"(?:(?:\S|(?<=/Application) (?=Support/))*/)?"  # `ps` does not quote the space in this macOS path
+_RUNS = r"^" + _DIR + r"(?:(?:node|[Pp]ython)[\w.-]*" + _OPTS + r"\s+" + _DIR + r")?"
 HEAVY_PROCESS = re.compile(
-    r"(?:^|/)(?:pytest|py\.test|tsgo|xcodebuild|basedpyright|mypy|knip|launchd_sim)(?:\s|$)"
-    r"|python[\d.]*\s(?:.*\s)?-m\s(?:pytest|mypy|basedpyright|pyright)\b"
-    r"|node[\w.-]*\s(?:.*\s)?--test\b"
-    r"|/(?:vitest|jest|playwright|@playwright/test|knip|eslint|tsgo)/"
-    r"|/typescript/(?:bin|lib)/tsc\b"
-    r"|/next/dist/bin/next\s+build\b|/vite/bin/vite\.js\s+build\b"
-    r"|(?:pnpm\.c?js|npm-cli\.js|yarn\.c?js|/bin/(?:pnpm|npm|yarn))\s+(?:\S+\s+)*?(?:install|i|ci|add)\b"
-    r"|(?:^|/)uv\s+(?:sync|pip\s+install)\b|(?:^|/)poetry\s+install\b"
-    r"|(?:^|/)docker\s+(?:build|buildx|compose\s.*\bbuild\b)"
+    _RUNS + r"(?:"
+    r"(?:pytest|py\.test|vitest|jest|eslint|knip|mypy|basedpyright|tsc(?:\.js)?|tsgo|xcodebuild|launchd_sim)(?:[\s/]|$)"
+    r"|(?:playwright|playwright/cli\.js|@playwright/test/cli\.js)\s+(?:test|install)\b"
+    r"|next(?:/dist/bin/next)?\s+build\b|vite(?:/bin/vite\.js)?\s+build\b"
+    r"|(?:pnpm(?:\.c?js)?|npm(?:-cli\.js)?|yarn(?:\.c?js)?)\s+(?:\S+\s+)*?(?:install|i|ci|add)\b"
+    r"|uv\s+(?:sync|pip\s+install)\b|poetry\s+install\b"
+    r"|docker\s+(?:build|buildx|compose\s.*\bbuild\b)"
+    r")"
+    r"|^" + _DIR + r"[Pp]ython[\w.-]*" + _OPTS + r"\s+-m\s+(?:pytest|mypy|basedpyright|pyright)\b"
+    r"|^" + _DIR + r"node[\w.-]*" + _OPTS + r"\s+--test\b"
 )
-_NOT_A_JOB = re.compile(r"^(?:\S*/)?(?:zsh|bash|sh|dash|fish|grep|rg|ps|less|tail|cat)(?:\s|$)")
 _VM_STAT_PAGE = re.compile(r"page size of (\d+) bytes")
 _VM_STAT_SWAPOUTS = re.compile(r"^Swapouts:\s+(\d+)", re.MULTILINE)
 
@@ -155,7 +160,7 @@ def heavy_jobs(ps_lines: list[str]) -> list[tuple[int, int, str]]:
             continue
         pid, ppid, command = int(parts[0]), int(parts[1]), parts[3]
         parent[pid] = ppid
-        if not _NOT_A_JOB.search(command) and HEAVY_PROCESS.search(command):
+        if HEAVY_PROCESS.match(command):
             heavy[pid] = (_seconds(parts[2]), command)
     jobs = []
     for pid, (age, command) in heavy.items():
@@ -259,10 +264,41 @@ def describe(machine: dict, recent: int, swapout_mibps: float | None = None) -> 
     )
 
 
+def first_in_line(place: Path) -> bool:
+    """Whether no command that came before `place` still waits. A waiting command keeps its place
+    locked, so one whose lock is free was killed, and its place is cleared. Called under the lock."""
+    for earlier in sorted(place.parent.iterdir()):
+        if earlier.name >= place.name:
+            break
+        try:
+            with earlier.open() as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except FileNotFoundError:  # it has just stopped waiting
+            continue
+        earlier.unlink(missing_ok=True)
+    return True
+
+
 def hold(payload: dict) -> str | None:
-    """Wait for room; return a refusal reason, or None once the command may run."""
+    """Wait in line for room; return a refusal reason, or None once the command may run."""
+    waiting = STATE / "waiting"
+    waiting.mkdir(parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        place = waiting / str(time.time_ns())
+        held = place.open("w")
+        fcntl.flock(held, fcntl.LOCK_EX)
+    try:
+        return wait_for_room(payload, place)
+    finally:
+        place.unlink(missing_ok=True)
+        held.close()
+
+
+def wait_for_room(payload: dict, place: Path) -> str | None:
     started = time.monotonic()
-    STATE.mkdir(parents=True, exist_ok=True)
     while True:
         with (STATE / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -272,7 +308,7 @@ def hold(payload: dict) -> str | None:
             capacity = slots(machine["ram_gib"], machine["free_disk_gib"])
             started_lately = sum(1 for _, age, _ in machine["jobs"] if age < RAMP_S)
             jobs = len(machine["jobs"]) + max(0, len(recent) - started_lately)
-            if admit(jobs, capacity, machine["pressure"], swapout):
+            if first_in_line(place) and admit(jobs, capacity, machine["pressure"], swapout):
                 marker(payload).touch()
                 waited = time.monotonic() - started
                 if waited >= 10:
