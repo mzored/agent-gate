@@ -15,6 +15,7 @@ A heavy command (see HEAVY_COMMAND) waits until
   MAX_SWAPOUT_MIBPS. The kernel's free-memory level is no guide: it read 30-44% while the host
   swapped out 270 MB/s. With no heavy job running, only critical pressure holds a command back, so
   work always progresses.
+Waiting commands go in the order they came, so a session that sends many cannot keep another's waiting.
 Waiters share one reading of the machine, taken at most every POLL_S seconds, so however many
 agents wait, the gate costs the Mac one `ps` a second; the swap-out rate comes from the shared
 readings, so a command does not wait to measure it.
@@ -263,10 +264,41 @@ def describe(machine: dict, recent: int, swapout_mibps: float | None = None) -> 
     )
 
 
+def first_in_line(place: Path) -> bool:
+    """Whether no command that came before `place` still waits. A waiting command keeps its place
+    locked, so one whose lock is free was killed, and its place is cleared. Called under the lock."""
+    for earlier in sorted(place.parent.iterdir()):
+        if earlier.name >= place.name:
+            break
+        try:
+            with earlier.open() as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except FileNotFoundError:  # it has just stopped waiting
+            continue
+        earlier.unlink(missing_ok=True)
+    return True
+
+
 def hold(payload: dict) -> str | None:
-    """Wait for room; return a refusal reason, or None once the command may run."""
+    """Wait in line for room; return a refusal reason, or None once the command may run."""
+    waiting = STATE / "waiting"
+    waiting.mkdir(parents=True, exist_ok=True)
+    with (STATE / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        place = waiting / str(time.time_ns())
+        held = place.open("w")
+        fcntl.flock(held, fcntl.LOCK_EX)
+    try:
+        return wait_for_room(payload, place)
+    finally:
+        place.unlink(missing_ok=True)
+        held.close()
+
+
+def wait_for_room(payload: dict, place: Path) -> str | None:
     started = time.monotonic()
-    STATE.mkdir(parents=True, exist_ok=True)
     while True:
         with (STATE / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -276,7 +308,7 @@ def hold(payload: dict) -> str | None:
             capacity = slots(machine["ram_gib"], machine["free_disk_gib"])
             started_lately = sum(1 for _, age, _ in machine["jobs"] if age < RAMP_S)
             jobs = len(machine["jobs"]) + max(0, len(recent) - started_lately)
-            if admit(jobs, capacity, machine["pressure"], swapout):
+            if first_in_line(place) and admit(jobs, capacity, machine["pressure"], swapout):
                 marker(payload).touch()
                 waited = time.monotonic() - started
                 if waited >= 10:

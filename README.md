@@ -11,7 +11,7 @@ A heavy command is a test runner, type check, dependency install, build, image b
 - Fewer heavy jobs run on the Mac than it has slots: one per 5 GiB of RAM, and no more than one per 5 GiB of free disk beyond a 5 GiB reserve, because macOS swaps to the disk. A job counts once however many workers it starts, and every booted simulator counts as a job for as long as it runs. A command the gate let through counts until it ends, or for 30 seconds if the gate is not told that it ended, because its processes may not show at once.
 - Memory is calm: macOS memory pressure is normal and the Mac swaps out no more than 10 MiB/s. When no heavy job runs, only critical pressure holds a command, so work always progresses.
 
-Only heavy commands wait; the agents themselves and every other command run at once. Waiting commands share one reading of the Mac a second, so a long queue costs the Mac almost nothing. After nine minutes of waiting, a command is refused with a list of what holds the machine, and the agent can run it again later. If the hook itself fails, it lets the command run and logs why.
+Only heavy commands wait; the agents themselves and every other command run at once. Waiting commands go in the order they came and share one reading of the Mac a second, so a long queue costs the Mac almost nothing. After nine minutes of waiting, a command is refused with a list of what holds the machine, and the agent can run it again later. If the hook itself fails, it lets the command run and logs why.
 
 ## Install
 

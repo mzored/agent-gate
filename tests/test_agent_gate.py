@@ -191,6 +191,31 @@ class Hold(unittest.TestCase):
         with mock.patch.object(gate, "read_machine", lambda: next(readings)):
             self.assertIsNone(gate.hold({"tool_use_id": "t1", "cwd": "/w"}))
 
+    def test_a_freed_slot_goes_to_the_command_that_came_first(self):
+        readings, late = [machine(3)], []
+
+        def arrive_as_a_slot_frees(_):
+            readings[0] = machine(0)
+            with mock.patch.object(gate, "WAIT_S", 0):
+                late.append(gate.hold({"tool_use_id": "late"}))
+
+        with mock.patch.object(gate, "read_machine", lambda: readings[0]), mock.patch.object(gate, "POLL_S", 0), \
+                mock.patch.object(gate.time, "sleep", arrive_as_a_slot_frees):
+            self.assertIsNone(gate.hold({"tool_use_id": "first"}))
+        self.assertIn("Not run", late[0] or "admitted")
+
+    def test_a_command_killed_while_it_waited_holds_nobody_back(self):
+        child = os.fork()
+        if child == 0:
+            with mock.patch.object(gate, "read_machine", lambda: machine(3)), \
+                    mock.patch.object(gate.time, "sleep", lambda _: os._exit(0)):
+                gate.hold({"tool_use_id": "killed"})
+            os._exit(1)
+        self.assertEqual(os.waitpid(child, 0)[1], 0)
+        time.sleep(gate.POLL_S)
+        with mock.patch.object(gate, "read_machine", lambda: machine(0)), mock.patch.object(gate, "WAIT_S", 0):
+            self.assertIsNone(gate.hold({"tool_use_id": "next"}))
+
     def test_just_admitted_commands_hold_their_slot_before_their_processes_show(self):
         with mock.patch.object(gate, "read_machine", lambda: machine(1)):
             self.assertIsNone(gate.hold({"tool_use_id": "a"}))
