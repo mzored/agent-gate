@@ -63,6 +63,7 @@ LIGHT = [
     "scripts/testing/playwright-cli.sh --help",
     "playwright-cli -s=ru click \"getByRole('button')\"",
     "docker buildx ls 2>/dev/null",
+    "docker " + "--opt " * 40 + "ps",  # hangs when an option can be read in more than one way
     "C=node_modules/.pnpm/playwright-core@1.65.1/node_modules/playwright; ls $C",
 ]
 
@@ -106,6 +107,31 @@ class Machine(unittest.TestCase):
     def test_a_job_counts_once_whatever_its_workers_and_a_booted_simulator_is_a_job(self):
         jobs = gate.heavy_jobs(PS.splitlines())
         self.assertEqual([(pid, age) for pid, age, _ in jobs], [(201, 42), (300, 42), (400, 42), (700, 3723)])
+
+    def test_the_program_a_process_runs_makes_it_a_job_not_what_its_arguments_name(self):
+        playwright = "/opt/homebrew/lib/node_modules/@playwright/cli/node_modules/playwright/cli.js"
+        agent = f'claude -p Run python -m pytest --mcp-config {{"command": "node", "args": ["{playwright}", "mcp"]}}'
+        for command in (
+            agent,
+            f"/Applications/Claude.app/Contents/Helpers/disclaimer -- {agent}",
+            f"node {playwright} mcp --headless",
+            "node /w/server.js --config /w/jest/config.json",
+            "git add tests/jest/setup.js",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(gate.heavy_jobs([f"100 1 00:42 {command}"]), [])
+        for command in (
+            "node --max-old-space-size=4096 /w/node_modules/.bin/../@playwright/test/cli.js test",
+            "node /w/node_modules/.bin/jest --runInBand",
+            "node /w/node_modules/typescript/lib/tsc.js --noEmit",
+            "node /Users/u/Library/Application Support/app/node_modules/vitest/vitest.mjs run",
+            "/opt/python/Python.app/Contents/MacOS/Python /w/.venv/bin/pytest -m db",
+            "/w/.venv/bin/python -X dev -m pytest",
+            "node /opt/homebrew/bin/pnpm --dir /w/client install",
+            "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild test",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(len(gate.heavy_jobs([f"100 1 00:42 {command}"])), 1)
 
     def test_swap_is_read_in_bytes(self):
         self.assertEqual(gate.swapped_out_bytes(VM_STAT), 975033 * 16384)

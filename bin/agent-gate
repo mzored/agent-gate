@@ -54,7 +54,7 @@ DISK_RESERVE_GIB = 5
 # A command is heavy when one of its segments starts with one of these, after `cd`, `time`, `env`,
 # `do`, variable assignments and the like. Matching segment starts, not anywhere, keeps paths, commit
 # messages and heredoc text that merely name a tool from counting.
-_OPTS = r"(?:\s+--?[\w-]+(?:[= ](?!-)\S+)?)*"
+_OPTS = r"(?:\s+-[\w-]+(?:[= ](?!-)\S+)?)*"
 _END = r"(?![\w-])"  # `playwright-cli click` drives a browser; it is not `playwright`
 HEAVY_COMMAND = re.compile(
     r"(?:\S*/)?(?:pytest|py\.test|vitest|jest|playwright|tsc|tsgo|mypy|basedpyright|pyright|knip|mocha|"
@@ -90,21 +90,25 @@ _LEADING_NOISE = re.compile(
 _SHELL_C = re.compile(r"(?:^|[;&|(\s])(?:\S*/)?(?:sh|bash|zsh)\s+-[A-Za-z]*c[A-Za-z]*\s+'([^']*)'")
 _HEREDOC_START = re.compile(r"<<-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
 
-# A process is part of a heavy job when its command line runs one of these tools. A booted simulator
-# runs one launchd_sim and keeps its memory until it shuts down, whoever booted it. The browser that
-# `playwright-cli` keeps open runs from playwright-core and is not one: it idles between commands.
+# A process is part of a heavy job when the program it runs is one of these tools: its executable, or
+# the script its interpreter runs. Arguments never count, since they only name tools: an agent's carry
+# its prompt and its MCP servers. A booted simulator runs one launchd_sim and keeps its memory until it
+# shuts down, whoever booted it. A browser that `playwright-cli` or Playwright's MCP server keeps open
+# is not a job: it idles between commands.
+_DIR = r"(?:(?:\S|(?<=/Application) (?=Support/))*/)?"  # `ps` does not quote the space in this macOS path
+_RUNS = r"^" + _DIR + r"(?:(?:node|[Pp]ython)[\w.-]*" + _OPTS + r"\s+" + _DIR + r")?"
 HEAVY_PROCESS = re.compile(
-    r"(?:^|/)(?:pytest|py\.test|tsgo|xcodebuild|basedpyright|mypy|knip|launchd_sim)(?:\s|$)"
-    r"|python[\d.]*\s(?:.*\s)?-m\s(?:pytest|mypy|basedpyright|pyright)\b"
-    r"|node[\w.-]*\s(?:.*\s)?--test\b"
-    r"|/(?:vitest|jest|playwright|@playwright/test|knip|eslint|tsgo)/"
-    r"|/typescript/(?:bin|lib)/tsc\b"
-    r"|/next/dist/bin/next\s+build\b|/vite/bin/vite\.js\s+build\b"
-    r"|(?:pnpm\.c?js|npm-cli\.js|yarn\.c?js|/bin/(?:pnpm|npm|yarn))\s+(?:\S+\s+)*?(?:install|i|ci|add)\b"
-    r"|(?:^|/)uv\s+(?:sync|pip\s+install)\b|(?:^|/)poetry\s+install\b"
-    r"|(?:^|/)docker\s+(?:build|buildx|compose\s.*\bbuild\b)"
+    _RUNS + r"(?:"
+    r"(?:pytest|py\.test|vitest|jest|eslint|knip|mypy|basedpyright|tsc(?:\.js)?|tsgo|xcodebuild|launchd_sim)(?:[\s/]|$)"
+    r"|(?:playwright|playwright/cli\.js|@playwright/test/cli\.js)\s+(?:test|install)\b"
+    r"|next(?:/dist/bin/next)?\s+build\b|vite(?:/bin/vite\.js)?\s+build\b"
+    r"|(?:pnpm(?:\.c?js)?|npm(?:-cli\.js)?|yarn(?:\.c?js)?)\s+(?:\S+\s+)*?(?:install|i|ci|add)\b"
+    r"|uv\s+(?:sync|pip\s+install)\b|poetry\s+install\b"
+    r"|docker\s+(?:build|buildx|compose\s.*\bbuild\b)"
+    r")"
+    r"|^" + _DIR + r"[Pp]ython[\w.-]*" + _OPTS + r"\s+-m\s+(?:pytest|mypy|basedpyright|pyright)\b"
+    r"|^" + _DIR + r"node[\w.-]*" + _OPTS + r"\s+--test\b"
 )
-_NOT_A_JOB = re.compile(r"^(?:\S*/)?(?:zsh|bash|sh|dash|fish|grep|rg|ps|less|tail|cat)(?:\s|$)")
 _VM_STAT_PAGE = re.compile(r"page size of (\d+) bytes")
 _VM_STAT_SWAPOUTS = re.compile(r"^Swapouts:\s+(\d+)", re.MULTILINE)
 
@@ -155,7 +159,7 @@ def heavy_jobs(ps_lines: list[str]) -> list[tuple[int, int, str]]:
             continue
         pid, ppid, command = int(parts[0]), int(parts[1]), parts[3]
         parent[pid] = ppid
-        if not _NOT_A_JOB.search(command) and HEAVY_PROCESS.search(command):
+        if HEAVY_PROCESS.match(command):
             heavy[pid] = (_seconds(parts[2]), command)
     jobs = []
     for pid, (age, command) in heavy.items():
